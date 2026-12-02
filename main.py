@@ -699,7 +699,49 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 0 if ok else 1
 
 
-def cmd_check(_: argparse.Namespace) -> int:
+def _live_test_key(prefix: str, key: str) -> str:
+    """يختبر مفتاحاً واحداً بطلب رخيص. يرجع نصاً قصيراً (بدون كشف المفتاح)."""
+    try:
+        if prefix == "GEMINI_API_KEY":
+            from google import genai
+            next(iter(genai.Client(api_key=key).models.list(config={"page_size": 1})), None)
+            return "✅ valid"
+        if prefix == "GROQ_API_KEY":
+            from groq import Groq
+            Groq(api_key=key, timeout=20).models.list()
+            return "✅ valid"
+        if prefix == "PEXELS_API_KEY":
+            r = requests.get("https://api.pexels.com/v1/search", headers={"Authorization": key},
+                             params={"query": "test", "per_page": 1}, timeout=20)
+        else:
+            r = requests.get("https://pixabay.com/api/videos/",
+                             params={"key": key, "q": "test", "per_page": 3}, timeout=20)
+        return "✅ valid" if r.status_code == 200 else f"❌ rejected (HTTP {r.status_code})"
+    except Exception as e:
+        msg = str(e)
+        bad = any(h in msg.lower() for h in ("api key", "401", "403", "invalid", "unauthorized"))
+        return "❌ rejected: " + msg[:80] if bad else "⚠️ could not test: " + msg[:80]
+
+
+def _key_report(prefix: str, live: bool) -> list[tuple[bool, str, str]]:
+    """سطر لكل مفتاح: الطول + مطابقة الشكل المتوقع (+ اختبار حي اختياري)."""
+    import re
+    ring = C.get_ring(prefix)
+    out: list[tuple[bool, str, str]] = []
+    pattern = C.KEY_FORMATS.get(prefix)
+    for i, key in enumerate(ring.keys, 1):
+        fmt_ok = bool(pattern and re.fullmatch(pattern, key))
+        detail = f"len={len(key)}, " + ("format OK" if fmt_ok else "unusual format")
+        good = fmt_ok
+        if live:
+            res = _live_test_key(prefix, key)
+            detail += " → " + res
+            good = res.startswith("✅")
+        out.append((good, f"{prefix} #{i}", detail))
+    return out
+
+
+def cmd_check(args: argparse.Namespace) -> int:
     ok = True
 
     def line(name: str, good: bool, detail: str = "") -> None:
@@ -711,10 +753,13 @@ def cmd_check(_: argparse.Namespace) -> int:
     for tool in ("ffmpeg", "ffprobe", "node"):
         line(tool, shutil.which(tool) is not None)
     line("render.mjs", C.RENDER_SCRIPT.exists())
+    live = bool(getattr(args, "live", False))
     for prefix, required in (("GEMINI_API_KEY", True), ("GROQ_API_KEY", False),
                              ("PEXELS_API_KEY", True), ("PIXABAY_API_KEY", False)):
         n = len(C.get_ring(prefix))
         line(prefix, n > 0 or not required, f"{n} key(s)")
+        for good, name, detail in _key_report(prefix, live):
+            print(f"       {'✅' if good else '⚠️'} {name}: {detail}")
     line("GitHub token/repo", store().configured(), "GITHUB_TOKEN + GITHUB_REPOSITORY")
     line("Apps Script", queue().configured(), "APPS_SCRIPT_URL + APPS_SCRIPT_SECRET")
     for lang in C.LANGS:
@@ -788,6 +833,7 @@ def parse_args() -> argparse.Namespace:
     sp.set_defaults(fn=cmd_run)
 
     sp = sub.add_parser("check", help="فحص البيئة")
+    sp.add_argument("--live", action="store_true", help="اختبار كل مفتاح فعلياً (طلب رخيص لكل مفتاح)")
     sp.set_defaults(fn=cmd_check)
 
     sp = sub.add_parser("cleanup", help="حذف أصول الفيديو الأقدم من 48 ساعة")
