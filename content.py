@@ -298,6 +298,43 @@ def _classify(err: Exception) -> str:
     return "other"
 
 
+_PARAM_HINTS = ("thinking", "temperature", "budget", "thinking_level", "response_mime_type",
+                "unknown name", "not supported", "unsupported")
+
+
+def _is_param_error(err: Exception) -> bool:
+    """400 بسبب معاملات الإعداد (لا المفتاح ولا الموديل) → جرّب إعداداً أبسط لنفس الموديل."""
+    s = str(err).lower()
+    return ("400" in s or "invalid_argument" in s) and any(h in s for h in _PARAM_HINTS) \
+        and "api key" not in s
+
+
+def _gemini_configs(model: str, max_tokens: int, temperature: float,
+                    json_mode: bool, types: Any) -> list[dict]:
+    """سلّم إعدادات من الأدق إلى الأبسط.
+
+    Gemini 3.x: لا thinking_budget ولا temperature (مُهمَلان) → thinking_level.
+    Gemini 2.x: temperature + thinking_budget=0.
+    الأخير دائماً إعداد عارٍ يعمل مع أي موديل. رموز التفكير تُحسب من max_output_tokens
+    فنرفع الحد حتى لا ينقطع الـ JSON.
+    """
+    base: dict[str, Any] = {"max_output_tokens": min(8192, max(max_tokens * 3, 2048))}
+    if json_mode:
+        base["response_mime_type"] = "application/json"
+    ladder: list[dict] = []
+    try:
+        if model.startswith("gemini-3"):
+            level = getattr(getattr(types, "ThinkingLevel", None), "LOW", "low")
+            ladder.append({**base, "thinking_config": types.ThinkingConfig(thinking_level=level)})
+        else:
+            ladder.append({**base, "temperature": temperature,
+                           "thinking_config": types.ThinkingConfig(thinking_budget=0)})
+    except Exception:
+        pass
+    ladder.append(dict(base))
+    return ladder
+
+
 def _call_gemini(prompt: str, max_tokens: int, temperature: float,
                  json_mode: bool, op: str) -> Optional[str]:
     ring = C.get_ring("GEMINI_API_KEY")
@@ -311,35 +348,38 @@ def _call_gemini(prompt: str, max_tokens: int, temperature: float,
         return None
 
     for model in C.GEMINI_TEXT_MODELS:
-        for _ in range(len(ring) * 2):
+        key_failures = 0
+        while key_failures < len(ring) * 2:
             key = ring.current()
-            try:
-                client = _gemini_clients.setdefault(key, genai.Client(api_key=key))
-                kwargs: dict[str, Any] = dict(
-                    temperature=temperature,
-                    max_output_tokens=max_tokens,
-                )
-                if json_mode:
-                    kwargs["response_mime_type"] = "application/json"
+            client = _gemini_clients.setdefault(key, genai.Client(api_key=key))
+            advance = False
+            for cfg in _gemini_configs(model, max_tokens, temperature, json_mode, types):
                 try:
-                    kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-                except Exception:
-                    pass
-                log.info("  🤖 %s [gemini %s key#%d]", op, model, ring.index + 1)
-                resp = client.models.generate_content(
-                    model=model, contents=prompt,
-                    config=types.GenerateContentConfig(**kwargs))
-                text = (getattr(resp, "text", None) or "").strip()
-                if text:
-                    return text
-                raise AIError("empty response")
-            except Exception as e:
-                kind = _classify(e)
-                log.warning("  ⚠️  gemini %s [%s]: %s", model, kind, str(e)[:100])
-                if kind == "model":
-                    break                       # الموديل التالي
+                    log.info("  🤖 %s [gemini %s key#%d]", op, model, ring.index + 1)
+                    resp = client.models.generate_content(
+                        model=model, contents=prompt,
+                        config=types.GenerateContentConfig(**cfg))
+                    text = (getattr(resp, "text", None) or "").strip()
+                    if text:
+                        return text
+                    raise AIError("empty response")
+                except Exception as e:
+                    if _is_param_error(e):
+                        log.info("  ↪ %s rejected config (%s) — trying simpler", model, str(e)[:70])
+                        continue                           # الإعداد الأبسط لنفس الموديل
+                    kind = _classify(e)
+                    log.warning("  ⚠️  gemini %s [%s]: %s", model, kind, str(e)[:100])
+                    if kind == "model":
+                        key_failures = 10 ** 6             # الموديل التالي
+                    else:
+                        key_failures += 1
+                        ring.rotate()
+                        time.sleep(2 if kind == "rate" else 1)
+                    advance = True
+                    break
+            if not advance:
+                key_failures += 1                           # كل الإعدادات رُفضت (غير متوقع)
                 ring.rotate()
-                time.sleep(2 if kind == "rate" else 1)
     return None
 
 
