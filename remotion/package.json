@@ -1,14 +1,18 @@
 {
-  "name": "video-publisher-worker",
-  "version": "1.0.0",
+  "name": "video-renderer",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
+  "description": "FFmpeg + Playwright renderer (cinematic clips, xfade transitions, animated words / ASS subtitles)",
+  "main": "render.mjs",
   "scripts": {
-    "test": "node test.mjs",
-    "deploy": "wrangler deploy",
-    "dev": "wrangler dev --test-scheduled"
+    "install-browsers": "npx playwright install chromium --with-deps",
+    "test": "node --check render.mjs && echo OK"
   },
-  "devDependencies": {
-    "wrangler": "^3.90.0"
+  "dependencies": {
+    "playwright": "1.50.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
   }
 }
