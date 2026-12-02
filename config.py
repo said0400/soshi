@@ -146,11 +146,21 @@ def apps_script_settings() -> dict[str, str]:
 # الذكاء الاصطناعي
 # ═══════════════════════════════════════════════════════════════
 
+# النصوص: الأحدث أولاً. نموذج غير موجود → 404 → ينتقل الكود للتالي تلقائياً.
+# (2.5 يُعاد توجيهه إلى 3.8 في 1 ديسمبر 2026 — نُبقيه كاحتياط انتقالي فقط)
 GEMINI_TEXT_MODELS: list[str] = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ]
-GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+# الصوت: Gemini 3.8 TTS عبر Interactions API (يتطلب google-genai >= 2.25.0).
+# ⚠️ gemini-2.5-flash-preview-tts أُوقف في 17 نوفمبر 2026.
+GEMINI_TTS_MODELS: list[str] = [
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+]
+TTS_FALLBACK_VOICE = "Kore"
 
 # احتياطي عند فشل كل مفاتيح Gemini
 GROQ_MODELS: list[str] = [
@@ -164,6 +174,23 @@ AI_MAX_RETRIES    = 3
 AI_OP_SLEEP       = float(get_env("AI_OPERATION_SLEEP", "1.0") or 1.0)
 AI_BATCH_TAGS     = 10
 AI_BATCH_KEYWORDS = 20
+
+
+def clean_key(v: str) -> str:
+    """ينظّف أخطاء اللصق الشائعة: مسافات، علامات اقتباس، 'NAME=' أو 'Bearer ' في البداية."""
+    v = (v or "").strip().strip("\"'`").strip()
+    v = re.sub(r"^(?:[A-Z][A-Z0-9_]*\s*[=:]\s*)", "", v)
+    v = re.sub(r"^(?:Bearer|Key)\s+", "", v, flags=re.I)
+    return v.strip().strip("\"'`").strip()
+
+
+# شكل المفاتيح المتوقع (للتشخيص فقط — لا يُرفض مفتاح بسببه)
+KEY_FORMATS: dict[str, str] = {
+    "GEMINI_API_KEY": r"AIza[0-9A-Za-z_\-]{35}",
+    "GROQ_API_KEY": r"gsk_[0-9A-Za-z]{40,}",
+    "PEXELS_API_KEY": r"[0-9A-Za-z]{40,}",
+    "PIXABAY_API_KEY": r"[0-9]+-[0-9a-f]{20,}",
+}
 
 
 class KeyRing:
@@ -183,13 +210,14 @@ class KeyRing:
         seen: set[str] = set()
 
         def add(v: str) -> None:
+            v = clean_key(v)
             if v and v not in seen:
                 seen.add(v)
                 keys.append(v)
 
         # سرّ واحد يحوي عدة مفاتيح مفصولة بفاصلة أو سطر جديد
         for part in re.split(r"[,\n;]+", get_env(self.prefix)):
-            add(part.strip())
+            add(clean_key(part))
         for i in range(1, max_scan + 1):
             add(get_env(f"{self.prefix}_{i}"))
             add(get_env(f"{self.prefix}{i}"))
@@ -367,6 +395,7 @@ RISER_TAGS  = frozenset({"climax", "revelation", "tension"})
 
 STREET_STYLE: dict[str, dict[str, str]] = {
     "ar": {
+        "accent": "Saudi Khaliji street accent, ق pronounced as g",
         "name": "لهجة الشارع السعودي (خليجي)",
         "text": ("اكتب بأسلوب شباب الخليج السعودي: والله، يبيلك، خوش، زين، شدة، "
                  "تكفى، شف، اسمع. مباشر وحماسي كأنك تكلم صاحبك. إيموجي. بلا فصحى رسمية."),
@@ -376,6 +405,7 @@ STREET_STYLE: dict[str, dict[str, str]] = {
         "cta": "شاهد الفيديو كاملاً! 🔥",
     },
     "fr": {
+        "accent": "modern Parisian urban street French",
         "name": "argot français de rue",
         "text": ("Écris en argot français urbain: wesh, c'est ouf, trop stylé, carrément, "
                  "grave, c'est chaud, t'as vu. Direct et énergique, comme à un pote. "
@@ -386,6 +416,7 @@ STREET_STYLE: dict[str, dict[str, str]] = {
         "cta": "Regarde la vidéo complète ! 🔥",
     },
     "en": {
+        "accent": "American Gen Z urban accent",
         "name": "American street slang",
         "text": ("Write in authentic Gen Z American street slang: no cap, fr fr, lowkey, "
                  "bussin, it's giving, facts, bet, deadass, hits different. Keep it real "
@@ -396,6 +427,7 @@ STREET_STYLE: dict[str, dict[str, str]] = {
         "cta": "Watch the full video! 🔥",
     },
     "es": {
+        "accent": "Madrid street Spanish, Peninsular accent",
         "name": "lenguaje de calle español (España)",
         "text": ("Escribe en jerga callejera de España: tío, mola, flipar, de puta madre "
                  "(suave), qué fuerte, en plan, vamos, hostia, currar, guay, ni de coña. "
