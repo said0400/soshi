@@ -4,7 +4,7 @@ audio.py — الصوت: TTS + المحاذاة + المزج (v1.0)
 يدمج: tts + sync + audio_manager  (Whisper عبر faster-whisper بلا PyTorch)
 
 الخط الكامل (produce_audio):
-    1) Gemini TTS (مقاطع ≤ 300 كلمة) → voice.wav
+    1) Gemini 3.8 TTS عبر Interactions API (مقاطع ≤ 300 كلمة، أسلوب لكل جملة) → voice.wav
     2) قص الصمت الأولي + تسريع (Short فقط)
     3) محاذاة: faster-whisper ثم مطابقة كلمات Whisper مع كلمات السكريبت
        → aligned: عنصر واحد بالضبط لكل unit (لا انزياح تاجات)
@@ -17,6 +17,7 @@ audio.py — الصوت: TTS + المحاذاة + المزج (v1.0)
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -85,48 +86,6 @@ def _safe_unlink(*paths: str | Path) -> None:
 # 1) TTS (Gemini)
 # ═══════════════════════════════════════════════════════════════
 
-def _build_tts_prompt(units: list[dict], lang: str) -> str:
-    st = C.STREET_STYLE[lang]
-    used = sorted({u["final_tag"] for u in units})
-    legend = "\n".join(f"[{t}]: {C.TAGS.get(t, C.TAGS[C.DEFAULT_TAG])[0]}" for t in used)
-    script = "\n\n".join(f"[{u['final_tag']}] {u['text']}" for u in units)
-    return f"""Read the transcript below aloud with an authentic street accent and real emotion.
-
-# Voice profile
-{st['voice']}
-Speak EXACTLY as written, never "correct" it into formal language. Sound like a real
-person talking to friends, not a news anchor.
-
-# Delivery tags
-Each paragraph starts with a [tag] describing HOW to say it. NEVER speak the tag itself.
-Change your delivery with every tag:
-{legend}
-
-# Rules
-1. Read EVERY word from start to finish. Never trail off or stop early.
-2. Keep natural pauses between paragraphs.
-
-# Transcript
-{script}"""
-
-
-def _extract_pcm(chunk: Any) -> list[tuple[bytes, str]]:
-    out: list[tuple[bytes, str]] = []
-    for cand in getattr(chunk, "candidates", None) or []:
-        content = getattr(cand, "content", None)
-        for part in getattr(content, "parts", None) or []:
-            inline = getattr(part, "inline_data", None)
-            data = getattr(inline, "data", None)
-            if data:
-                out.append((data, getattr(inline, "mime_type", None) or "audio/L16;rate=24000"))
-    return out
-
-
-def _rate_from_mime(mime: str) -> int:
-    m = re.search(r"rate=(\d+)", mime or "")
-    return int(m.group(1)) if m else TTS_RATE_DEFAULT
-
-
 def _write_wav(pcm: bytes, rate: int, path: Path) -> None:
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
@@ -135,64 +94,152 @@ def _write_wav(pcm: bytes, rate: int, path: Path) -> None:
         w.writeframes(pcm)
 
 
-def _tts_chunk(units: list[dict], lang: str, op: str) -> tuple[bytes, int]:
-    """يولّد PCM لمقطع واحد مع إعادة المحاولة وتدوير المفاتيح. يرجع (pcm, rate)."""
+class _BadRequest(Exception):
+    """400 بسبب شكل الطلب (لا المفتاح ولا الحصة) → خفّض أسلوب الإرسال."""
+
+
+def _err_kind(e: Exception) -> str:
+    m = str(e).lower()
+    if any(h in m for h in ("api key", "api_key_invalid", "401", "403", "unauthenticated",
+                            "permission_denied")):
+        return "auth"
+    if any(h in m for h in ("429", "resource_exhausted", "quota", "rate limit", "too many")):
+        return "rate"
+    if any(h in m for h in ("404", "not found", "model_not_found", "does not exist")):
+        return "model"
+    if "400" in m or "invalid_argument" in m or "invalid argument" in m:
+        return "bad"
+    return "other"
+
+
+def _style_for(unit: dict, lang: str) -> str:
+    """أسلوب الجملة (يُرسل في speech_metadata.style، لا داخل النص — النص يُقرأ حرفياً)."""
+    accent = C.STREET_STYLE[lang]["accent"]
+    delivery = C.TAGS.get(unit.get("final_tag", C.DEFAULT_TAG), C.TAGS[C.DEFAULT_TAG])[0]
+    return f"{accent}. Casual street delivery, never formal. {delivery}."
+
+
+def _tts_body(model: str, units: list[dict], lang: str, voice: str, styled: bool) -> dict:
+    if styled:
+        items = [{"type": "text", "text": u["text"],
+                  "annotations": [{"type": "speech_metadata", "style": _style_for(u, lang)}]}
+                 for u in units]
+        inp: Any = [{"type": "user_input", "content": items}]
+    else:
+        inp = "\n\n".join(u["text"] for u in units)      # بلا أسلوب: أضمن شيء يعمل
+    return {
+        "model": model,
+        "input": inp,
+        "response_format": {"type": "audio", "mime_type": "audio/l16",
+                            "sample_rate": TTS_RATE_DEFAULT},
+        "generation_config": {"speech_config": [{"voice": voice}]},
+    }
+
+
+def _rate_from_mime(mime: str) -> int:
+    m = re.search(r"rate=(\d+)", mime or "")
+    return int(m.group(1)) if m else TTS_RATE_DEFAULT
+
+
+def _extract_audio(interaction: Any) -> tuple[bytes, int]:
+    item = getattr(interaction, "output_audio", None)
+    if item is None:
+        for step in getattr(interaction, "steps", None) or []:
+            for c in getattr(step, "content", None) or []:
+                if getattr(c, "type", "") == "audio":
+                    item = c
+                    break
+            if item is not None:
+                break
+    if item is None:
+        raise RuntimeError("no audio in response")
+    data = getattr(item, "data", None)
+    if isinstance(data, str):
+        data = base64.b64decode(data)
+    if not data:
+        raise RuntimeError("empty audio data")
+    data = bytes(data)
+    if data[:4] == b"RIFF":                       # WAV رغم طلب L16 → أزل الترويسة
+        data = data[44:]
+    return data, _rate_from_mime(getattr(item, "mime_type", "") or "")
+
+
+def _tts_call(units: list[dict], lang: str, op: str, styled: bool) -> tuple[bytes, int]:
+    """استدعاء واحد لـ Interactions API مع تدوير المفاتيح والموديلات."""
     from google import genai
-    from google.genai import types
 
     ring = C.get_ring("GEMINI_API_KEY")
     if not len(ring):
         raise RuntimeError("No Gemini API keys for TTS")
-
-    prompt = _build_tts_prompt(units, lang)
+    models = C.GEMINI_TTS_MODELS
     words = sum(len(u["text"].split()) for u in units)
     expected = words / C.WPM_BY_LANG.get(lang, 160) * 60
-    attempts = min(8, max(3, len(ring) * 2))
-    cfg = types.GenerateContentConfig(
-        temperature=1.0,
-        response_modalities=["AUDIO"],
-        speech_config=types.SpeechConfig(
-            voice_config=types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                    voice_name=C.TTS_VOICE[lang]))),
-    )
-
+    voice = C.TTS_VOICE[lang]
+    attempts = min(12, max(4, len(ring) * 2 + len(models)))
+    mi = 0
     last: Optional[Exception] = None
-    best: tuple[bytes, int] = (b"", TTS_RATE_DEFAULT)
+    best: Optional[tuple[bytes, int]] = None
+
     for attempt in range(attempts):
-        key = ring.current()
+        model = models[mi % len(models)]
         try:
-            log.info("  🎙️  %s [key#%d attempt %d/%d, %d words]",
-                     op, ring.index + 1, attempt + 1, attempts, words)
-            client = genai.Client(api_key=key)
-            pcm = bytearray()
-            rate = TTS_RATE_DEFAULT
-            for ch in client.models.generate_content_stream(
-                    model=C.GEMINI_TTS_MODEL, contents=prompt, config=cfg):
-                for data, mime in _extract_pcm(ch):
-                    if data[:4] == b"RIFF":
-                        data = data[44:]
-                    rate = _rate_from_mime(mime)
-                    pcm.extend(data)
-            if not pcm:
-                raise RuntimeError("no audio returned")
+            log.info("  🎙️  %s [%s key#%d try %d/%d, %d words%s]", op, model, ring.index + 1,
+                     attempt + 1, attempts, words, "" if styled else ", plain")
+            client = genai.Client(api_key=ring.current())
+            inter = client.interactions.create(
+                **_tts_body(model, units, lang, voice, styled), timeout=300)
+            pcm, rate = _extract_audio(inter)
             dur = len(pcm) / 2 / rate
-            if len(best[0]) < len(pcm):
-                best = (bytes(pcm), rate)
+            if best is None or len(pcm) > len(best[0]):
+                best = (pcm, rate)
             if expected > 6 and dur < expected * 0.5:
                 raise RuntimeError(f"truncated audio ({dur:.1f}s vs ~{expected:.1f}s)")
-            return bytes(pcm), rate
+            return pcm, rate
         except Exception as e:
             last = e
-            msg = str(e).lower()
-            log.warning("  ⚠️  TTS error: %s", str(e)[:110])
-            ring.rotate()
-            time.sleep(3 if any(h in msg for h in ("429", "quota", "exhausted")) else 1.5)
+            kind = _err_kind(e)
+            log.warning("  ⚠️  TTS [%s]: %s", kind, str(e)[:130])
+            if kind == "bad":
+                if "voice" in str(e).lower() and voice != C.TTS_FALLBACK_VOICE:
+                    voice = C.TTS_FALLBACK_VOICE
+                    log.warning("  ↪ voice rejected — using %s", voice)
+                    continue
+                raise _BadRequest(str(e)) from e
+            if kind == "model":
+                mi += 1
+            elif kind == "rate":
+                ring.rotate()
+                if (attempt + 1) % max(1, len(ring)) == 0:
+                    mi += 1
+                time.sleep(5)
+            else:
+                ring.rotate()
+                time.sleep(1.5)
 
-    if best[0]:
+    if best is not None:
         log.warning("  ⚠️  TTS: using best (possibly short) result")
         return best
     raise RuntimeError(f"TTS failed: {last}")
+
+
+def _tts_chunk(units: list[dict], lang: str, op: str) -> tuple[bytes, int]:
+    """سلّم: (1) كل الجمل بأسلوب لكل جملة  (2) جملة بجملة  (3) نص بلا أسلوب."""
+    try:
+        return _tts_call(units, lang, op, styled=True)
+    except _BadRequest as e:
+        log.warning("  ↪ multi-style request rejected (%s) — per-sentence calls", str(e)[:80])
+    try:
+        pcm = bytearray()
+        rate = TTS_RATE_DEFAULT
+        for i, u in enumerate(units):
+            p, rate = _tts_call([u], lang, f"{op} s{i + 1}/{len(units)}", styled=True)
+            if i:
+                pcm.extend(b"\x00\x00" * int(rate * 0.15))
+            pcm.extend(p)
+        return bytes(pcm), rate
+    except _BadRequest as e:
+        log.warning("  ↪ per-sentence style rejected (%s) — plain text", str(e)[:80])
+    return _tts_call(units, lang, op, styled=False)
 
 
 def synthesize(units: list[dict], lang: str, out_wav: Path) -> float:
